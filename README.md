@@ -1,4 +1,4 @@
-# Brinkworth et al. (2026) 
+# Brinkworth et al. (2026)  Improving duckweed strain selection through image-based phenotyping and constrained nonlinear growth modelling
 
 Preprint: To be uploaded
 
