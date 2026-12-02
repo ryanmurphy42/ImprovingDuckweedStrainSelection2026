@@ -1,0 +1,2136 @@
+---
+title: "Duckweed strain selection using Boltzmann logistic modelling"
+subtitle: "Code to reproduce all R-generated figures and tables"
+author: "Patrick Brinkworth"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## About this document
+
+This document refits the Boltzmann logistic models and rebuilds every figure and table in the paper that is produced in R:
+
+| Item | Where |
+|---|---|
+| Table 1 (two-point RGR rankings) | Section 4 |
+| Figure 3 (example fit) | Section 5 |
+| Figure 4 (strain growth curves, fixed-*K* model) | Section 5 |
+| Figure 5 (unconstrained vs fixed-*K* strain comparison) | Section 5 |
+| Table 5 (strain parameters, fixed-*K* model) | Section 6 |
+| Tables 6 and 7 (strain rankings and rank correlations) | Section 6 |
+| Table A1 (significant Tukey comparisons) | Section 6 |
+| Figure B1 and Table B3 (uncertainty and spread) | Sections 5 and 6 |
+| Table C4 (non-growing duckweed, strains 001 and 004) | Section 6 |
+| Dataset counts, R² and uncertainty tests, change in *S*<sub>k</sub>, segmentation-method comparison (text of Sections 2 and 3) | Section 7 |
+| Fig. D2, Fig. E3 | Section 8|
+| Results that cannot be reproduced from the CSV | Section 9 |
+
+Figures 1, 2a and 2b and the image-processing values come from the MATLAB workflow and are not made here.
+
+**To run:** put `duckweed_results_9OctRuler.csv` in the same folder as this file and knit. Figures are saved as PDFs in the same folder:
+`Boltzmann_Fit_Example.pdf` (Fig. 3), `FixedKStrainCurves.pdf` (Fig. 4), `SigStrainDiffs_Free_vs_FixedK.pdf` (Fig. 5) and `U_S_Schematic.pdf` (Fig. B1).
+
+Model formulations (paper Table 3):
+
+| Model | Carrying capacity *K* | Initial condition *A*(0) | Object names below |
+|---|---|---|---|
+| M1 | estimated | estimated | `M1_*` |
+| M2 | fixed at 962.11 mm² | estimated | `M2_*` |
+| M3 | estimated | fixed at observed *A*<sub>0</sub> | `M3_*` |
+| M4 | fixed at 962.11 mm² | fixed at observed *A*<sub>0</sub> | `M4_*` |
+
+## 1. Setup
+
+```{r libraries}
+library(tidyverse)   # dplyr, tidyr, purrr, readr, stringr, ggplot2, tibble
+library(minpack.lm)  # nlsLM
+library(broom)       # tidy() for nls fits
+library(emmeans)     # estimated marginal means and Tukey comparisons
+library(lme4)        # linear mixed-effects models (Section 7)
+library(lmerTest)
+library(multcompView) # compact letter display (Fig. 5)
+library(patchwork)   # stacking the two panels of Fig. 5
+library(kableExtra)  # table formatting
+```
+
+```{r settings}
+K_fixed <- 962.11                                        # well area (mm^2): fixed carrying capacity in M2 and M4
+bad_strains    <- c("011", "014")                        # excluded: insufficient growth
+bad_replicates <- c("002-4", "002-6", "012-4", "012-5")  # excluded: no measurable growth (final area < 20 mm^2)
+```
+
+## 2. Data preparation
+
+Strain labels are corrected after day 7, then the non-growing ("problematic") area is added back to the HSV-segmented area to give total duckweed area per dish per day.
+
+```{r data}
+duckweed_raw <- read_csv("duckweed_results_9OctRuler.csv")
+
+duckweed_fixed <- duckweed_raw %>%
+  separate(DishID, into = c("Strain", "Replicate"), sep = "-", remove = FALSE) %>%
+  mutate(
+    Strain = case_when(
+      Day > 7 & Strain == "011" ~ "012",
+      Day > 7 & Strain == "012" ~ "013",
+      TRUE ~ Strain
+    ),
+    DishID = str_c(Strain, Replicate, sep = "-")
+  ) %>%
+  select(-Strain, -Replicate)
+
+# One total-area value per dish per day (any duplicate rows are averaged)
+duckweed_area <- duckweed_fixed %>%
+  mutate(Area_mm2 = DuckweedArea_HSVOnly_mm2 + ProblematicArea_mm2) %>%
+  group_by(DishID, Day) %>%
+  summarise(Area_mm2 = mean(Area_mm2, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    Strain       = str_extract(DishID, "^[^-_]+"),
+    DishID_short = str_extract(DishID, "^[^-]+-[0-9]+")
+  )
+
+# Retained dataset: 12 strains, with the four non-growing replicates removed
+duckweed_retained <- duckweed_area %>%
+  filter(!Strain %in% bad_strains, !DishID_short %in% bad_replicates)
+```
+
+## 3. Model fitting
+
+All models are Boltzmann logistic curves,
+
+$$A(t) = k + \frac{K - k}{1 + e^{-\alpha (t - T)}},$$
+
+fitted to each replicate separately by nonlinear least squares.
+
+```{r boltzmann}
+boltzmann <- function(Day, k, K, alpha, T) {
+  k + (K - k) / (1 + exp(-alpha * (Day - T)))
+}
+
+# Boltzmann curve when A(0) = A0 is imposed (k is then determined by A0, K, alpha and T)
+boltzmann_A0 <- function(Day, A0, K, alpha, T) {
+  k <- (A0 * (1 + exp(alpha * T)) - K) / exp(alpha * T)
+  k + (K - k) / (1 + exp(-alpha * (Day - T)))
+}
+
+# Strain-specific R^2: `pred` is the strain-mean curve evaluated at
+# every replicate-level observation of that strain
+r2_by_strain <- function(pred_data) {
+  pred_data %>%
+    group_by(Strain) %>%
+    summarise(
+      SSR      = sum((Area_mm2 - pred)^2, na.rm = TRUE),
+      SST      = sum((Area_mm2 - mean(Area_mm2, na.rm = TRUE))^2, na.rm = TRUE),
+      total_R2 = 1 - SSR / SST,
+      .groups = "drop"
+    )
+}
+```
+
+### M1: *K* and initial condition estimated
+
+```{r m1}
+fit_M1 <- function(d) {
+  d <- d %>% arrange(Day)
+  tryCatch(
+    nlsLM(
+      Area_mm2 ~ k + (K - k) / (1 + exp(-alpha * (Day - T))),
+      data = d,
+      start = list(
+        k = min(d$Area_mm2, na.rm = TRUE),
+        K = max(d$Area_mm2, na.rm = TRUE),
+        alpha = 0.5,
+        T = median(d$Day)
+      ),
+      control = nls.lm.control(maxiter = 500)
+    ),
+    error = function(e) NULL
+  )
+}
+
+# Fits M1 to every trajectory; `by` lists the columns that identify one trajectory
+fit_M1_table <- function(data, by = c("DishID", "Strain")) {
+  data %>%
+    group_by(across(all_of(by))) %>%
+    nest() %>%
+    ungroup() %>%
+    mutate(
+      fit = map(data, fit_M1),
+      params = map(
+        fit,
+        ~ if (is.null(.x))
+            tibble(k_est = NA_real_, K_est = NA_real_, alpha_est = NA_real_, T_est = NA_real_)
+          else
+            tidy(.x) %>%
+              select(term, estimate) %>%
+              pivot_wider(
+                names_from = term,
+                values_from = estimate,
+                names_glue = "{term}_est"
+              )
+      )
+    ) %>%
+    select(all_of(by), params) %>%
+    unnest(params) %>%
+    # keep biologically plausible fits (failed fits remain as NA rows)
+    filter(
+      is.na(K_est)     | (K_est > 300 & K_est < 1500),
+      is.na(alpha_est) | (alpha_est > 0.1 & alpha_est < 100),
+      is.na(T_est)     | (T_est > 0 & T_est < 100)
+    )
+}
+
+# M1 is fitted to the same 68 retained replicate trajectories as M2-M4
+M1_params <- fit_M1_table(duckweed_retained)
+
+# Strain-level summary (mean and SE of the replicate-level estimates)
+M1_strain <- M1_params %>%
+  group_by(Strain) %>%
+  summarise(
+    n_rep      = sum(!is.na(K_est)),
+    mean_K     = mean(K_est,     na.rm = TRUE),
+    mean_k     = mean(k_est,     na.rm = TRUE),
+    mean_alpha = mean(alpha_est, na.rm = TRUE),
+    se_alpha   = sd(alpha_est,   na.rm = TRUE) / sqrt(n_rep),
+    mean_T     = mean(T_est,     na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Strain-level R^2 (valid fits only)
+M1_R2 <- duckweed_retained %>%
+  semi_join(M1_params %>% filter(!is.na(K_est)), by = c("DishID", "Strain")) %>%
+  left_join(M1_strain %>% select(Strain, mean_K, mean_k, mean_alpha, mean_T), by = "Strain") %>%
+  mutate(pred = boltzmann(Day, mean_k, mean_K, mean_alpha, mean_T)) %>%
+  r2_by_strain()
+```
+
+### M2: *K* fixed, initial condition estimated
+
+```{r m2}
+fit_M2 <- function(d) {
+  d <- d %>% arrange(Day)
+  tryCatch(
+    nlsLM(
+      Area_mm2 ~ k + (K_fixed - k) / (1 + exp(-alpha * (Day - T))),
+      data = d,
+      start = list(
+        k = min(d$Area_mm2, na.rm = TRUE),
+        alpha = 0.5,
+        T = median(d$Day)
+      ),
+      control = nls.lm.control(maxiter = 500)
+    ),
+    error = function(e) NULL
+  )
+}
+
+M2_params <- duckweed_retained %>%
+  group_by(DishID, Strain) %>%
+  nest() %>%
+  ungroup() %>%
+  mutate(fit = map(data, fit_M2)) %>%
+  filter(!map_lgl(fit, is.null)) %>%
+  mutate(
+    params = map(
+      fit,
+      ~ tidy(.x) %>%
+          select(term, estimate) %>%
+          pivot_wider(names_from = term, values_from = estimate)
+    )
+  ) %>%
+  select(DishID, Strain, params) %>%
+  unnest(params) %>%
+  rename(k_est = k, alpha_est = alpha, T_est = T) %>%
+  mutate(K_est = K_fixed) %>%
+  filter(
+    is.na(alpha_est) | (alpha_est > 0.1 & alpha_est < 100),
+    is.na(T_est)     | (T_est > 0 & T_est < 100)
+  )
+
+# Strain-level summary
+M2_strain <- M2_params %>%
+  group_by(Strain) %>%
+  summarise(
+    replicates = sum(!is.na(alpha_est)),
+    K          = K_fixed,
+    k          = mean(k_est,     na.rm = TRUE),
+    SE_k       = sd(k_est,       na.rm = TRUE) / sqrt(replicates),
+    alpha      = mean(alpha_est, na.rm = TRUE),
+    SE_alpha   = sd(alpha_est,   na.rm = TRUE) / sqrt(replicates),
+    T          = mean(T_est,     na.rm = TRUE),
+    SE_T       = sd(T_est,       na.rm = TRUE) / sqrt(replicates),
+    .groups = "drop"
+  )
+
+# Strain-level R^2: strain-mean curve against all replicate observations of that strain
+M2_R2 <- duckweed_retained %>%
+  left_join(M2_strain %>% select(Strain, k, K, alpha, T), by = "Strain") %>%
+  mutate(pred = boltzmann(Day, k, K, alpha, T)) %>%
+  r2_by_strain()
+```
+
+### M3: *K* estimated, initial condition fixed at the observed *A*<sub>0</sub>
+
+With *A*(0) = *A*<sub>0</sub> imposed, the lower asymptote is determined by the other parameters: *k* = (*A*<sub>0</sub>(1 + *e*^(α*T*)) − *K*) / *e*^(α*T*).
+
+```{r m3}
+fit_M3 <- function(d) {
+  d <- d %>% arrange(Day)
+  A0 <- d$Area_mm2[1]
+
+  boltz_A0 <- function(Day, K, alpha, T) {
+    k <- (A0 * (1 + exp(alpha * T)) - K) / exp(alpha * T)
+    k + (K - k) / (1 + exp(-alpha * (Day - T)))
+  }
+
+  fit <- tryCatch(
+    nlsLM(
+      Area_mm2 ~ boltz_A0(Day, K, alpha, T),
+      data = d,
+      start = list(K = max(d$Area_mm2) * 1, alpha = 0.5, T = median(d$Day)),
+      lower = c(100, 0.01, 1),
+      upper = c(2000, 5, 40),
+      control = nls.lm.control(maxiter = 500)
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(fit)) return(NULL)
+
+  params <- coef(fit)
+  tibble(
+    A0        = A0,
+    K_est     = params["K"],
+    alpha_est = params["alpha"],
+    T_est     = params["T"]
+  )
+}
+
+M3_params <- duckweed_retained %>%
+  group_by(DishID, Strain) %>%
+  nest() %>%
+  ungroup() %>%
+  mutate(fit_results = map(data, fit_M3)) %>%
+  filter(!map_lgl(fit_results, is.null)) %>%
+  unnest(fit_results) %>%
+  select(-data)
+
+M3_strain <- M3_params %>%
+  group_by(Strain) %>%
+  summarise(
+    n        = n(),
+    A0_mean  = mean(A0),
+    K        = mean(K_est),
+    alpha    = mean(alpha_est),
+    SE_alpha = sd(alpha_est) / sqrt(n),
+    T        = mean(T_est),
+    .groups = "drop"
+  )
+
+M3_R2 <- duckweed_retained %>%
+  left_join(M3_strain %>% select(Strain, A0_mean, K, alpha, T), by = "Strain") %>%
+  mutate(pred = boltzmann_A0(Day, A0_mean, K, alpha, T)) %>%
+  r2_by_strain()
+```
+
+### M4: *K* fixed and initial condition fixed
+
+```{r m4}
+fit_M4 <- function(d) {
+  d <- d %>% arrange(Day)
+  A0 <- d$Area_mm2[1]
+  K  <- K_fixed
+
+  boltz_A0K <- function(Day, alpha, T) {
+    k <- (A0 * (1 + exp(alpha * T)) - K) / exp(alpha * T)
+    k + (K - k) / (1 + exp(-alpha * (Day - T)))
+  }
+
+  fit <- tryCatch(
+    nlsLM(
+      Area_mm2 ~ boltz_A0K(Day, alpha, T),
+      data = d,
+      start = list(alpha = 0.5, T = median(d$Day)),
+      lower = c(0.01, 1),
+      upper = c(5, 40),
+      control = nls.lm.control(maxiter = 500)
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(fit)) return(NULL)
+
+  params <- coef(fit)
+  tibble(
+    A0        = A0,
+    K_est     = K_fixed,
+    alpha_est = params["alpha"],
+    T_est     = params["T"]
+  )
+}
+
+M4_params <- duckweed_retained %>%
+  group_by(DishID, Strain) %>%
+  nest() %>%
+  ungroup() %>%
+  mutate(fit_results = map(data, fit_M4)) %>%
+  filter(!map_lgl(fit_results, is.null)) %>%
+  unnest(fit_results) %>%
+  select(-data)
+
+M4_strain <- M4_params %>%
+  group_by(Strain) %>%
+  summarise(
+    n        = n(),
+    A0_mean  = mean(A0),
+    K        = K_fixed,
+    alpha    = mean(alpha_est),
+    SE_alpha = sd(alpha_est) / sqrt(n),
+    T        = mean(T_est),
+    .groups = "drop"
+  )
+
+M4_R2 <- duckweed_retained %>%
+  left_join(M4_strain %>% select(Strain, A0_mean, K, alpha, T), by = "Strain") %>%
+  mutate(pred = boltzmann_A0(Day, A0_mean, K, alpha, T)) %>%
+  r2_by_strain()
+```
+
+Check: the paper analyses 68 replicate trajectories under every formulation.
+
+```{r replicate-check}
+tibble(
+  Model      = c("M1", "M2", "M3", "M4"),
+  Replicates = c(
+    n_distinct(M1_params$DishID[!is.na(M1_params$K_est)]),
+    n_distinct(M2_params$DishID),
+    n_distinct(M3_params$DishID),
+    n_distinct(M4_params$DishID)
+  )
+)
+```
+
+## 4. Classical two-point relative growth rate (Table 1)
+
+```{r rgr}
+windows <- list(
+  c(4, 9),
+  c(9, 14),
+  c(14, 18),
+  c(18, 23),
+  c(7, 21)
+)
+
+# Two-point RGR for every replicate between days t1 and t2
+compute_rgr_window <- function(data, t1, t2) {
+
+  data %>%
+    filter(Day %in% c(t1, t2)) %>%
+    select(DishID, Day, Area_mm2) %>%
+    pivot_wider(
+      names_from = Day,
+      values_from = Area_mm2,
+      names_prefix = "Day_"
+    ) %>%
+    filter(
+      !is.na(.data[[paste0("Day_", t1)]]),
+      !is.na(.data[[paste0("Day_", t2)]]),
+      .data[[paste0("Day_", t1)]] > 0,
+      .data[[paste0("Day_", t2)]] > 0
+    ) %>%
+    mutate(
+      alpha = log(
+        .data[[paste0("Day_", t2)]] /
+        .data[[paste0("Day_", t1)]]
+      ) / (t2 - t1),
+
+      Strain = str_extract(DishID, "^[^-_]+"),
+      Window = paste0(t1, "-", t2)
+    ) %>%
+    select(Strain, DishID, Window, alpha)
+}
+
+rgr_all <- bind_rows(
+  lapply(windows, function(w) {
+    compute_rgr_window(duckweed_retained, w[1], w[2])
+  })
+)
+
+# Strain means within each window, ranked from highest to lowest RGR
+rgr_rankings <- rgr_all %>%
+  group_by(Strain, Window) %>%
+  summarise(
+    n = n(),
+    alpha_mean = mean(alpha, na.rm = TRUE),
+    alpha_se = sd(alpha, na.rm = TRUE) / sqrt(n),
+    .groups = "drop"
+  ) %>%
+  group_by(Window) %>%
+  arrange(desc(alpha_mean), .by_group = TRUE) %>%
+  mutate(Rank = row_number()) %>%
+  ungroup()
+
+top3_by_window <- rgr_rankings %>%
+  group_by(Window) %>%
+  slice_max(alpha_mean, n = 3, with_ties = FALSE) %>%
+  arrange(Window, desc(alpha_mean)) %>%
+  ungroup()
+
+bottom3_by_window <- rgr_rankings %>%
+  group_by(Window) %>%
+  slice_min(alpha_mean, n = 3, with_ties = FALSE) %>%
+  arrange(Window, desc(alpha_mean)) %>%   # descending, so the worst strain is listed last
+  ungroup()
+```
+
+```{r table1}
+window_levels <- c("4-9", "9-14", "14-18", "18-23", "7-21")
+
+table1 <- bind_rows(
+  top3_by_window    %>% mutate(Category = "Greatest RGR"),
+  bottom3_by_window %>% mutate(Category = "Lowest RGR")
+) %>%
+  group_by(Window, Category) %>%
+  summarise(Strains = paste(Strain, collapse = ", "), .groups = "drop") %>%
+  mutate(
+    Window   = factor(Window, levels = window_levels),
+    Category = factor(Category, levels = c("Greatest RGR", "Lowest RGR"))
+  ) %>%
+  arrange(Window, Category) %>%
+  mutate(Window = str_replace(as.character(Window), "-", "\u2013"))
+
+table1 %>%
+  kbl(
+    col.names = c("Time Window (Days)", "Category", "Strains"),
+    caption = "Table 1: Comparison of duckweed strain rankings obtained using the classical two-point relative growth rate (RGR) formula across different sampling intervals. For each time window, the three strains with the greatest and lowest estimated RGR are shown in descending order (worst performing strain on the right)."
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+## 5. Figures
+
+### Figure 3: example fit (replicate 1 of strain 001, model M1)
+
+```{r fig3, fig.width=170/25.4, fig.height=90/25.4}
+dish <- "001-1"
+
+# Observed data
+obs <- duckweed_area %>%
+  filter(DishID == dish)
+
+# Fitted parameters for this dish (M1)
+fit_params <- M1_params %>%
+  filter(DishID == dish) %>%
+  slice(1)
+
+# Fitted Boltzmann curve
+curve_data <- data.frame(
+  Day = seq(0, 35, length.out = 300)
+) %>%
+  mutate(
+    Area_pred =
+      fit_params$k_est +
+      (fit_params$K_est - fit_params$k_est) /
+      (1 + exp(
+        -fit_params$alpha_est *
+        (Day - fit_params$T_est)
+      ))
+  )
+
+# Goodness of fit quoted in the Figure 3 caption
+residual_data <- obs %>%
+  mutate(
+    Area_pred =
+      fit_params$k_est +
+      (fit_params$K_est - fit_params$k_est) /
+      (1 + exp(
+        -fit_params$alpha_est *
+        (Day - fit_params$T_est)
+      )),
+    Residual = Area_mm2 - Area_pred
+  )
+
+RMSE <- sqrt(mean(residual_data$Residual^2, na.rm = TRUE))
+NRMSE_K <- 100 * RMSE / fit_params$K_est
+SSE  <- sum(residual_data$Residual^2, na.rm = TRUE)
+SST  <- sum((residual_data$Area_mm2 - mean(residual_data$Area_mm2, na.rm = TRUE))^2, na.rm = TRUE)
+R2   <- 1 - SSE / SST
+
+cat("R-squared:", round(R2, 4), "\n")
+cat("RMSE:", round(RMSE, 2), "mm^2\n")
+
+
+# ============================================================
+# 4. Plot Figure 3
+# ============================================================
+
+fig3 <- ggplot() +
+
+  # Observed points
+  geom_point(
+    data = obs,
+    aes(
+      x = Day,
+      y = Area_mm2,
+      colour = "Observed Values"
+    ),
+    shape = 16,
+    size = 2
+  ) +
+
+  # Boltzmann fit
+  geom_line(
+    data = curve_data,
+    aes(
+      x = Day,
+      y = Area_pred,
+      colour = "Boltzmann fit"
+    ),
+    linewidth = 1
+  ) +
+
+  scale_x_continuous(
+    limits = c(0, 35),
+    breaks = seq(0, 35, 5),
+    expand = c(0, 0)
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, 1000),
+    breaks = seq(0, 1000, 200),
+    expand = c(0, 0)
+  ) +
+
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "Observed Values" = "black",
+      "Boltzmann fit" = "#0072B2"
+    )
+  ) +
+
+  labs(
+    x = expression(italic(t)~"(days)"),
+    y = expression(italic(A)(italic(t))~"(mm"^2*")")
+  ) +
+  
+  guides(
+  colour = guide_legend(
+    override.aes = list(
+      linewidth = 0.5
+    )
+  )
+) +
+  
+  theme_classic(base_size = 13) +
+
+  theme(
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.5
+    ),
+
+    panel.grid.major = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    ),
+
+    panel.grid.minor = element_blank(),
+
+    axis.line = element_blank(),
+
+    legend.position = c(0.85, 0.25),
+
+    legend.background = element_rect(
+      fill = "white",
+      colour = "black",
+      linewidth = 0.3
+    ),
+
+    legend.key = element_blank()
+  )
+
+fig3
+
+# ============================================================
+# 5. Save Figure 3
+# ============================================================
+
+ggsave(
+  filename = "Boltzmann_Fit_Example.pdf",
+  plot = fig3,
+  device = cairo_pdf,
+  width = 170,
+  height = 90,
+  units = "mm"
+)
+```
+
+### Figure 4: strain growth curves (model M2)
+
+```{r fig4, fig.width=170/25.4, fig.height=90/25.4}
+# Replicate-level fitted curves, averaged to one curve per strain
+curve_data <- M2_params %>%
+  select(DishID, Strain, k_est, K_est, alpha_est, T_est) %>%
+  mutate(
+    Day = map(
+      DishID,
+      ~seq(0, 35, length.out = 300)
+    )
+  ) %>%
+  unnest(Day) %>%
+  mutate(
+    Area_pred = boltzmann(
+      Day,
+      k_est,
+      K_est,
+      alpha_est,
+      T_est
+    )
+  )
+
+# Strains shown
+selected_strains <- c("001", "006", "007", "003", "002")
+
+selected_curve_data <- M2_strain %>%
+  filter(Strain %in% selected_strains) %>%
+  crossing(Day = seq(0, 35, length.out = 300)) %>%
+  mutate(Area_pred = boltzmann(Day, k, K, alpha, T))
+
+
+# ============================================================
+# 5. Plot Figure 4
+# ============================================================
+
+fig4 <- ggplot(
+  selected_curve_data,
+  aes(Day, Area_pred, colour = Strain)
+) +
+
+  geom_line(linewidth = 1) +
+
+  geom_vline(
+    xintercept = 28,
+    linewidth = 0.3,
+    linetype = "dashed",
+    colour = "black"
+  ) +
+
+  scale_x_continuous(
+    limits = c(0, 35),
+    breaks = seq(0, 35, 5),
+    expand = c(0, 0)
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, 1000),
+    breaks = seq(0, 1000, 200),
+    expand = c(0, 0)
+  ) +
+
+  labs(
+    x = expression(italic(t)~"(days)"),
+    y = expression(italic(A)(italic(t))~"(mm"^2*")"),
+    colour = "Strain"
+  ) +
+  
+  guides(
+  colour = guide_legend(
+    override.aes = list(
+      linewidth = 0.5
+    )
+  )
+) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.5
+    ),
+
+    panel.grid.major = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    ),
+
+    panel.grid.minor = element_blank(),
+
+    axis.line = element_blank(),
+
+    # Legend inside plotting area
+    legend.position = c(0.92, 0.32),
+
+    legend.background = element_rect(
+      fill = "white",
+      colour = "black",
+      linewidth = 0.3
+    ),
+
+    legend.key = element_blank()
+  )
+
+fig4
+
+# ============================================================
+# 6. Save Figure 4
+# ============================================================
+
+ggsave(
+  filename = "FixedKStrainCurves.pdf",
+  plot = fig4,
+  device = cairo_pdf,
+  width = 170,
+  height = 90,
+  units = "mm"
+)
+```
+
+### Figure 5: unconstrained (M1) vs fixed-*K* (M2) strain growth rates
+
+```{r fig5, fig.width=170/25.4, fig.height=180/25.4}
+#-----------------------------------------------------------
+# 1. Function to calculate emmeans + Tukey letters
+#-----------------------------------------------------------
+
+get_alpha_emmeans <- function(model) {
+
+  # Estimated marginal means
+  emm <- emmeans(
+    model,
+    ~ Strain
+  )
+
+  emm_df <- as.data.frame(emm)
+
+  # Tukey pairwise comparisons
+  tukey <- contrast(
+    emm,
+    method = "pairwise",
+    adjust = "tukey"
+  )
+
+  tukey_df <- as.data.frame(tukey)
+
+  #---------------------------------------------------------
+  # Create p-value matrix
+  #---------------------------------------------------------
+
+  strains <- as.character(emm_df$Strain)
+
+  p_matrix <- matrix(
+    1,
+    nrow = length(strains),
+    ncol = length(strains),
+    dimnames = list(strains, strains)
+  )
+
+  for (i in seq_len(nrow(tukey_df))) {
+
+    pair <- strsplit(
+      as.character(tukey_df$contrast[i]),
+      " - ",
+      fixed = TRUE
+    )[[1]]
+
+    strain1 <- sub("^Strain", "", pair[1])
+    strain2 <- sub("^Strain", "", pair[2])
+
+    p_matrix[strain1, strain2] <- tukey_df$p.value[i]
+    p_matrix[strain2, strain1] <- tukey_df$p.value[i]
+  }
+
+  #---------------------------------------------------------
+  # Generate compact letter display
+  #---------------------------------------------------------
+
+  # renamed from `letters` -> `cld_letters`: `letters` is base R's
+  # built-in a-z vector, and the relabeling step below needs it.
+  # Using `letters` as a variable name here would shadow it and
+  # silently break the relabeling.
+  cld_letters <- multcompView::multcompLetters(
+    p_matrix,
+    threshold = 0.05
+  )$Letters
+
+  letters_df <- data.frame(
+    Strain = names(cld_letters),
+    .group = cld_letters,
+    stringsAsFactors = FALSE
+  )
+
+  #---------------------------------------------------------
+  # Combine emmeans and letters
+  #---------------------------------------------------------
+
+  result <- emm_df %>%
+    left_join(
+      letters_df,
+      by = "Strain"
+    ) %>%
+    arrange(desc(emmean))
+
+  #---------------------------------------------------------
+  # Relabel CLD letters so 'a' = highest growth rate group,
+  # 'b' = next highest, etc.
+  #---------------------------------------------------------
+
+  original_letters <- unique(
+    unlist(
+      strsplit(result$.group, "")
+    )
+  )
+
+  letter_ranking <- data.frame(
+    old_letter = original_letters,
+    highest_emmean = sapply(
+      original_letters,
+      function(letter) {
+        max(
+          result$emmean[
+            grepl(letter, result$.group, fixed = TRUE)
+          ]
+        )
+      }
+    )
+  ) %>%
+    arrange(desc(highest_emmean))
+
+  new_letters <- setNames(
+    letters[seq_len(nrow(letter_ranking))],
+    letter_ranking$old_letter
+  )
+
+  result$.group <- sapply(
+    result$.group,
+    function(group) {
+
+      old_letters <- strsplit(group, "")[[1]]
+
+      paste0(
+        sort(new_letters[old_letters]),
+        collapse = ""
+      )
+    }
+  )
+
+  result
+}
+
+
+#-----------------------------------------------------------
+# 2. Fit one-way models for the replicate-level growth rates
+#-----------------------------------------------------------
+
+lm_alpha_fixedK <- lm(alpha_est ~ Strain, data = M2_params)   # fixed K (M2)
+lm_alpha_free   <- lm(alpha_est ~ Strain, data = M1_params)   # unconstrained (M1)
+
+
+#-----------------------------------------------------------
+# 4. Calculate emmeans + Tukey letters
+#-----------------------------------------------------------
+
+fixedK_plot <- get_alpha_emmeans(
+  lm_alpha_fixedK
+)
+
+free_plot <- get_alpha_emmeans(
+  lm_alpha_free
+)
+
+
+#-----------------------------------------------------------
+# 5. Order EACH plot independently
+#-----------------------------------------------------------
+
+# Fixed K: lowest -> highest growth rate
+fixedK_plot <- fixedK_plot %>%
+  arrange(emmean) %>%
+  mutate(
+    Strain = factor(
+      Strain,
+      levels = Strain
+    )
+  )
+
+# Variable K: lowest -> highest growth rate
+free_plot <- free_plot %>%
+  arrange(emmean) %>%
+  mutate(
+    Strain = factor(
+      Strain,
+      levels = Strain
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 6. Fixed K plot
+#-----------------------------------------------------------
+
+p_fixedK <- ggplot(
+  fixedK_plot,
+  aes(
+    x = Strain,
+    y = emmean
+  )
+) +
+
+  # 95% confidence intervals
+  geom_errorbar(
+    aes(
+      ymin = lower.CL,
+      ymax = upper.CL
+    ),
+    width = 0.12,
+    linewidth = 0.5
+  ) +
+
+  # Estimated growth rates
+  geom_point(
+    size = 3
+  ) +
+
+  # Tukey significance letters
+  geom_text(
+    aes(
+      y = upper.CL + 0.025,
+      label = .group
+    ),
+    size = 4,
+    fontface = "bold"
+  ) +
+
+  labs(
+    title = expression(paste("Fixed K, Fixed IC")),
+    x = "Strain",
+    y = expression(
+      "Strain Level Growth Rate " ~ bar(alpha)[jk]
+    )
+  ) +
+
+  scale_y_continuous(
+    limits = c(0.2, 0.85),
+    expand = expansion(
+      mult = c(0.02, 0.12)
+    )
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.6
+    ),
+
+    axis.line = element_blank(),
+
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    ),
+
+    panel.grid.minor = element_blank(),
+
+    axis.title = element_text(
+      size = 13
+    ),
+
+    axis.text = element_text(
+      size = 11,
+      colour = "black"
+    ),
+
+    axis.text.x = element_text(
+      margin = margin(t = 5)
+    ),
+
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5
+    ),
+
+    plot.margin = margin(
+      8, 8, 8, 8
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 7. Variable K plot
+#-----------------------------------------------------------
+
+p_free <- ggplot(
+  free_plot,
+  aes(
+    x = Strain,
+    y = emmean
+  )
+) +
+
+  # 95% confidence intervals
+  geom_errorbar(
+    aes(
+      ymin = lower.CL,
+      ymax = upper.CL
+    ),
+    width = 0.12,
+    linewidth = 0.5
+  ) +
+
+  # Estimated growth rates
+  geom_point(
+    size = 3
+  ) +
+
+  # Tukey significance letters
+  geom_text(
+    aes(
+      y = upper.CL + 0.025,
+      label = .group
+    ),
+    size = 4,
+    fontface = "bold"
+  ) +
+
+  labs(
+    title = expression(paste("Estimated K, Fixed IC")),
+    x = "Strain",
+    y = expression(
+      "Strain Level Growth Rate " ~ bar(alpha)[jk]
+    )
+  ) +
+
+  scale_y_continuous(
+    limits = c(0.2, 0.85),
+    expand = expansion(
+      mult = c(0.02, 0.12)
+    )
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.6
+    ),
+
+    axis.line = element_blank(),
+
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    ),
+
+    panel.grid.minor = element_blank(),
+
+    axis.title = element_text(
+      size = 13
+    ),
+
+    axis.text = element_text(
+      size = 11,
+      colour = "black"
+    ),
+
+    axis.text.x = element_text(
+      margin = margin(t = 5)
+    ),
+
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5
+    ),
+
+    plot.margin = margin(
+      8, 8, 8, 8
+    )
+  )
+
+
+#-----------------------------------------------------------
+# 8. Display side-by-side
+#-----------------------------------------------------------
+
+p_fixedK / p_free
+
+
+#-----------------------------------------------------------
+# 9. Save as vectorised PDF
+#-----------------------------------------------------------
+
+ggsave(
+  "SigStrainDiffs_Free_vs_FixedK.pdf",
+  plot = p_fixedK / p_free,
+  width = 170/25.4,
+  height = 180/25.4,
+  units = "in",
+  device = cairo_pdf
+)
+```
+
+### Figure B1: schematic of between-strain spread
+
+```{r figB1, fig.width=170/25.4, fig.height=90/25.4}
+library(ggplot2)
+library(dplyr)
+
+#===========================================================
+# Hypothetical data
+#===========================================================
+
+schematic <- tribble(
+  ~CVSE,      ~Strain, ~x,  ~y,  ~SE,
+
+   # Low S
+  "Low~S[k]",    "A",     1.8, 3.1, 0.20,
+  "Low~S[k]",    "B",     2.0, 3.0, 0.20,
+  "Low~S[k]",    "C",     2.2, 2.9, 0.20,
+
+  # High S
+  "High~S[k]",   "A",     1.2, 3.1, 0.20,
+  "High~S[k]",   "B",     2.0, 3.0, 0.20,
+  "High~S[k]",   "C",     2.8, 2.9, 0.20
+)
+
+#===========================================================
+# Plot
+#===========================================================
+
+ggplot(
+  schematic,
+  aes(
+    x = x,
+    y = y,
+    colour = Strain
+  )
+) +
+
+  # Within-strain uncertainty
+  geom_errorbarh(
+    aes(
+      xmin = x - SE,
+      xmax = x + SE
+    ),
+    height = 0.08,
+    linewidth = 0.55
+  ) +
+
+  # Strain-level estimates
+  geom_point(
+    shape = 16,
+    size = 4
+  ) +
+
+  # Low S vs High S
+  facet_wrap(
+  ~ CVSE,
+  nrow = 1,
+  labeller = label_parsed
+) +
+
+  scale_colour_manual(
+    values = c(
+      "A" = "#0072B2",
+      "B" = "#D55E00",
+      "C" = "#009E73"
+    )
+  ) +
+
+  coord_cartesian(
+    xlim = c(0.4, 3.6),
+    ylim = c(2.5, 3.5),
+    clip = "off"
+  ) +
+
+  labs(
+    x = NULL,
+    y = NULL,
+    colour = "Strain"
+  ) +
+
+  theme_classic(base_size = 14) +
+
+  theme(
+    legend.position = "bottom",
+
+    strip.background = element_rect(
+      fill = "grey95",
+      colour = "black"
+    ),
+
+    strip.text = element_text(face = "bold"),
+
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.4
+    ),
+
+    panel.spacing = unit(0.5, "cm")
+  )
+
+ggsave(
+  "U_S_Schematic.pdf",
+  width = 170/25.4,
+  height = 90/25.4,
+  device = cairo_pdf
+)
+```
+
+## 6. Tables
+
+### Table 5: strain-level parameters (model M2)
+
+```{r table5}
+table5 <- M2_strain %>%
+  left_join(M2_R2, by = "Strain") %>%
+  arrange(desc(alpha)) %>%
+  select(Strain, k, alpha, T, SE_k, SE_alpha, SE_T, replicates, total_R2)
+
+table5 %>%
+  kbl(
+    digits = 3,
+    col.names = c("Strain", "k", "\u03b1\u0304", "T", "SE(k)", "SE(\u03b1\u0304)", "SE(T)", "Replicates", "R\u00b2"),
+    caption = "Table 5: Mean Boltzmann logistic model parameters for each duckweed strain using HSV-only segmentation and the selected fixed-K, free-initial-condition formulation, with K = 962.11 mm\u00b2."
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+### Table A1: significant pairwise comparisons (model M2)
+
+```{r tableA1}
+emm_M2 <- emmeans(lm_alpha_fixedK, ~ Strain)
+
+tukey_M2 <- contrast(
+  emm_M2,
+  method = "pairwise",
+  adjust = "tukey"
+)
+
+format_p <- function(p, digits = 4) {
+  ifelse(p < 10^-digits, paste0("< ", format(10^-digits, scientific = FALSE)), formatC(p, format = "f", digits = digits))
+}
+
+tableA1 <- as.data.frame(tukey_M2) %>%
+  filter(p.value < 0.05) %>%
+  mutate(
+    contrast = str_replace(contrast, "^(?:Strain)?\\s*(\\S+) - (?:Strain)?\\s*(\\S+)$", "Strain \\1 \u2013 Strain \\2"),
+    estimate = formatC(estimate, format = "f", digits = 4),
+    SE       = formatC(SE, format = "f", digits = 4),
+    t.ratio  = formatC(t.ratio, format = "f", digits = 3),
+    p.value  = format_p(p.value)
+  )
+
+tableA1 %>%
+  kbl(
+    col.names = c("Contrast", "Estimate", "SE", "df", "t ratio", "p-value"),
+    align = "lrrrrr",
+    caption = "Table A1: Tukey-adjusted pairwise comparisons of growth rate between strains for the fixed-K, free-initial-condition formulation. Only statistically significant comparisons (p < 0.05) are shown."
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+### Tables 6 and 7: strain rankings and rank correlations
+
+```{r table6-7}
+# Strain mean growth-rate parameter under each formulation
+alpha_compare <- M4_strain %>%
+  select(Strain, alpha_fixedA0K = alpha) %>%
+  left_join(M3_strain %>% select(Strain, alpha_fixedA0 = alpha), by = "Strain") %>%
+  left_join(M2_strain %>% select(Strain, alpha_fixedK = alpha), by = "Strain") %>%
+  left_join(M1_strain %>% select(Strain, alpha_free = mean_alpha), by = "Strain")
+
+model_names <- c(
+  alpha_free     = "Estimated K, Fixed IC",
+  alpha_fixedK   = "Fixed K, Fixed IC",
+  alpha_fixedA0  = "Estimated K, fixed IC",
+  alpha_fixedA0K = "Fixed K, fixed IC"
+)
+
+# Strains not significantly different (Tukey, p >= 0.05) from the top-ranked strain
+not_sig_from_top <- function(params) {
+  emm <- emmeans(lm(alpha_est ~ Strain, data = params), ~ Strain)
+  emm_df <- as.data.frame(emm)
+  top <- as.character(emm_df$Strain[which.max(emm_df$emmean)])
+
+  as.data.frame(contrast(emm, method = "pairwise", adjust = "tukey")) %>%
+    separate(contrast, into = c("s1", "s2"), sep = " - ") %>%
+    mutate(across(c(s1, s2), ~ sub("^Strain", "", .x))) %>%
+    filter(s1 == top | s2 == top, p.value >= 0.05) %>%
+    transmute(Strain = if_else(s1 == top, s2, s1)) %>%
+    pull(Strain)
+}
+
+not_sig <- list(
+  alpha_free     = not_sig_from_top(M1_params),
+  alpha_fixedK   = not_sig_from_top(M2_params),
+  alpha_fixedA0  = not_sig_from_top(M3_params),
+  alpha_fixedA0K = not_sig_from_top(M4_params)
+)
+
+# Table 6: strains ordered by growth-rate parameter within each formulation
+ranking_table <- alpha_compare %>%
+  select(Strain, all_of(names(model_names))) %>%
+  pivot_longer(cols = -Strain, names_to = "Model", values_to = "alpha") %>%
+  group_by(Model) %>%
+  arrange(desc(alpha), .by_group = TRUE) %>%
+  mutate(
+    Rank  = row_number(),
+    Label = case_when(
+      Rank == 1 ~ paste0("\u2020", Strain),                                   # highest growth rate
+      Strain %in% not_sig[[first(Model)]] ~ cell_spec(Strain, "html", bold = TRUE),
+      TRUE ~ Strain
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(Model = factor(Model, levels = names(model_names), labels = unname(model_names))) %>%
+  select(Rank, Model, Label) %>%
+  arrange(Model, Rank) %>%
+  pivot_wider(names_from = Model, values_from = Label) %>%
+  arrange(Rank) %>%
+  select(-Rank)
+
+ranking_table %>%
+  kbl(
+    escape = FALSE,
+    caption = "Table 6: Ranking of strains by mean growth-rate parameter for each model formulation. IC denotes the initial condition. The dagger indicates the strain with the highest estimated growth rate, and bold type indicates strains that were not significantly different from it (Tukey-adjusted pairwise comparisons)."
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r table7}
+# Table 7: pairwise Spearman rank correlations between formulations
+table7_pairs <- tribble(
+  ~Model1,          ~Model2,           ~Comparison,
+  "alpha_free",     "alpha_fixedK",    "Estimated K, Fixed IC vs Fixed K, Fixed IC",
+  "alpha_free",     "alpha_fixedA0K",  "Estimated K, Fixed IC vs Fixed K, fixed IC",
+  "alpha_free",     "alpha_fixedA0",   "Estimated K, Fixed IC vs Estimated K, fixed IC",
+  "alpha_fixedK",   "alpha_fixedA0K",  "Fixed K, Fixed IC vs Fixed K, fixed IC",
+  "alpha_fixedK",   "alpha_fixedA0",   "Fixed K, Fixed IC vs Estimated K, fixed IC",
+  "alpha_fixedA0K", "alpha_fixedA0",   "Fixed K, fixed IC vs Estimated K, fixed IC"
+)
+
+table7 <- table7_pairs %>%
+  mutate(
+    test    = map2(Model1, Model2, ~ cor.test(alpha_compare[[.x]], alpha_compare[[.y]], method = "spearman")),
+    rho     = map_dbl(test, ~ unname(.x$estimate)),
+    p.value = map_dbl(test, ~ .x$p.value)
+  ) %>%
+  transmute(
+    Comparison,
+    rho = formatC(rho, format = "f", digits = 3),
+    p   = format_p(p.value, digits = 3)
+  )
+
+table7 %>%
+  kbl(
+    col.names = c("Comparison", "\u03c1", "p-value"),
+    align = "lrr",
+    caption = "Table 7: Pairwise Spearman rank correlations between strain mean growth-rate estimates obtained using the four model formulations. IC denotes the initial condition."
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+### Table B3: relative uncertainty and between-strain spread
+
+$\bar U_k$ is the mean over strains of SE($\bar\alpha_{jk}$)/$\bar\alpha_{jk}$, and $S_k$ is the SD of the strain means divided by their mean.
+
+```{r tableB3}
+tableB3 <- tibble(
+  Formulation = unname(model_names),
+  U_bar = c(
+    mean(M1_strain$se_alpha / M1_strain$mean_alpha),
+    mean(M2_strain$SE_alpha / M2_strain$alpha),
+    mean(M3_strain$SE_alpha / M3_strain$alpha),
+    mean(M4_strain$SE_alpha / M4_strain$alpha)
+  ),
+  S = c(
+    sd(M1_strain$mean_alpha) / mean(M1_strain$mean_alpha),
+    sd(M2_strain$alpha)      / mean(M2_strain$alpha),
+    sd(M3_strain$alpha)      / mean(M3_strain$alpha),
+    sd(M4_strain$alpha)      / mean(M4_strain$alpha)
+  )
+)
+
+tableB3 %>%
+  mutate(U_bar = formatC(U_bar, format = "f", digits = 5), S = formatC(S, format = "f", digits = 4)) %>%
+  kbl(
+    col.names = c("Model formulation", "Mean relative uncertainty, U\u0304k", "Relative spread, Sk"),
+    align = "lrr",
+    caption = "Table B3: Comparison of mean relative uncertainty and relative between-strain spread for the four model formulations. IC denotes the initial condition."
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+### Table C4: non-growing duckweed in strains 001 and 004
+
+For each observation, non-growing (problematic) area is divided by total detected duckweed area (HSV-only plus problematic area). Observations with total area of 20 mm² or less are excluded. Proportions are averaged within each replicate, and the replicate means are compared between strains with a Welch two-sample t-test.
+
+```{r tableC4}
+dish_prop <- duckweed_fixed %>%
+  separate(DishID, into = c("Strain", "Replicate"), sep = "-", remove = FALSE) %>%
+  filter(Strain %in% c("001", "004")) %>%
+  mutate(
+    total_area     = DuckweedArea_HSVOnly_mm2 + ProblematicArea_mm2,
+    prop_non-growing = ProblematicArea_mm2 / total_area
+  ) %>%
+  filter(total_area > 20) %>%
+  group_by(Strain, DishID) %>%
+  summarise(
+    mean_prop_nongrowing = mean(prop_nongrowing, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+tableC4 <- dish_prop %>%
+  group_by(Strain) %>%
+  summarise(
+    n         = n(),
+    mean_prop = mean(mean_prop_nongrowing),
+    se_prop   = sd(mean_prop_nongrowing) / sqrt(n),
+    .groups = "drop"
+  )
+
+welch_C4 <- t.test(mean_prop_nongrowing ~ Strain, data = dish_prop)   # Welch (unequal variances) by default
+
+tableC4 %>%
+  select(Strain, mean_prop, se_prop) %>%
+  kbl(
+    digits = 5,
+    col.names = c("Strain", "Mean non-growing proportion", "SE"),
+    caption = "Table C4: Mean proportion of duckweed classified as non-growing for strains 001 and 004."
+  ) %>%
+  kable_styling(full_width = FALSE)
+
+cat("Welch two-sample t-test, strain 001 vs 004: p =", signif(welch_C4$p.value, 4), "\n")
+```
+
+## 7. Other results reported in the text
+
+### 7.1 Dataset (Section 2.1)
+
+```{r dataset}
+dataset_summary <- tibble(
+  Quantity = c(
+    "Strains in the raw data",
+    "Strains retained",
+    "Well-level observations, 12 strains before replicate exclusions",
+    "Replicate trajectories retained",
+    "Well-level observations retained"
+  ),
+  Value = c(
+    n_distinct(duckweed_area$Strain),
+    n_distinct(duckweed_retained$Strain),
+    nrow(filter(duckweed_area, !Strain %in% bad_strains)),
+    n_distinct(duckweed_retained$DishID),
+    nrow(duckweed_retained)
+  )
+)
+
+dataset_summary %>%
+  kbl(caption = "Dataset counts quoted in Section 2.1 (14 strains, 12 retained, 936 observations, 68 trajectories, 884 observations).") %>%
+  kable_styling(full_width = FALSE)
+
+# Final-day area: the four excluded replicates all finish below 20 mm^2
+duckweed_area %>%
+  filter(!Strain %in% bad_strains) %>%
+  group_by(DishID) %>%
+  slice_max(Day, n = 1) %>%
+  ungroup() %>%
+  mutate(Group = if_else(DishID_short %in% bad_replicates, "Excluded replicates", "Retained replicates")) %>%
+  group_by(Group) %>%
+  summarise(
+    Replicates       = n(),
+    Min_final_area   = min(Area_mm2),
+    Max_final_area   = max(Area_mm2),
+    .groups = "drop"
+  ) %>%
+  kbl(digits = 2, caption = "Final-day duckweed area (mm\u00b2) of excluded and retained replicates.") %>%
+  kable_styling(full_width = FALSE)
+```
+
+### 7.2 Goodness of fit and relative uncertainty across formulations (Sections 3.1 and 3.4)
+
+Strain-specific R² and relative uncertainty *U*<sub>jk</sub> are compared across the four formulations with linear mixed-effects models (formulation fixed, strain random) and Tukey-adjusted pairwise comparisons.
+
+```{r lme}
+formulation_levels <- unname(model_names)
+
+r2_long <- bind_rows(
+  M1_R2 %>% mutate(Formulation = formulation_levels[1]),
+  M2_R2 %>% mutate(Formulation = formulation_levels[2]),
+  M3_R2 %>% mutate(Formulation = formulation_levels[3]),
+  M4_R2 %>% mutate(Formulation = formulation_levels[4])
+) %>%
+  select(Strain, total_R2, Formulation) %>%
+  mutate(Formulation = factor(Formulation, levels = formulation_levels))
+
+u_long <- bind_rows(
+  M1_strain %>% transmute(Strain, U = se_alpha / mean_alpha, Formulation = formulation_levels[1]),
+  M2_strain %>% transmute(Strain, U = SE_alpha / alpha,      Formulation = formulation_levels[2]),
+  M3_strain %>% transmute(Strain, U = SE_alpha / alpha,      Formulation = formulation_levels[3]),
+  M4_strain %>% transmute(Strain, U = SE_alpha / alpha,      Formulation = formulation_levels[4])
+) %>%
+  mutate(Formulation = factor(Formulation, levels = formulation_levels))
+
+# Mean and SD of the 12 strain-specific R^2 values per formulation
+R2_summary <- r2_long %>%
+  group_by(Formulation) %>%
+  summarise(Mean_R2 = mean(total_R2), SD_R2 = sd(total_R2), Min_R2 = min(total_R2), Max_R2 = max(total_R2), .groups = "drop")
+
+R2_summary %>%
+  kbl(digits = 4, caption = "Strain-specific R\u00b2 by model formulation (mean, SD, range over the 12 strains).") %>%
+  kable_styling(full_width = FALSE)
+
+# Linear mixed-effects models and Tukey-adjusted pairwise comparisons
+lme_R2 <- lmer(total_R2 ~ Formulation + (1 | Strain), data = r2_long)
+lme_U  <- lmer(U ~ Formulation + (1 | Strain), data = u_long)
+
+tukey_R2 <- as.data.frame(emmeans(lme_R2, pairwise ~ Formulation, adjust = "tukey")$contrasts)
+tukey_U  <- as.data.frame(emmeans(lme_U,  pairwise ~ Formulation, adjust = "tukey")$contrasts)
+
+tukey_R2 %>%
+  kbl(digits = 4, caption = "Tukey-adjusted pairwise comparisons of strain-specific R\u00b2 between formulations.") %>%
+  kable_styling(full_width = FALSE)
+
+tukey_U %>%
+  kbl(digits = 4, caption = "Tukey-adjusted pairwise comparisons of relative uncertainty U between formulations.") %>%
+  kable_styling(full_width = FALSE)
+
+cat("Smallest Tukey-adjusted p-value for U across all pairwise comparisons:", round(min(tukey_U$p.value), 4), "\n")
+
+# Unadjusted paired t-tests of U between formulations (paired by strain)
+U_wide <- u_long %>% pivot_wider(names_from = Formulation, values_from = U)
+
+U_paired <- combn(formulation_levels, 2, simplify = FALSE) %>%
+  map_dfr(function(pair) {
+    test <- t.test(U_wide[[pair[1]]], U_wide[[pair[2]]], paired = TRUE)
+    tibble(
+      Comparison      = paste(pair[1], "vs", pair[2]),
+      Mean_U_1        = mean(U_wide[[pair[1]]]),
+      Mean_U_2        = mean(U_wide[[pair[2]]]),
+      Mean_difference = mean(U_wide[[pair[2]]] - U_wide[[pair[1]]]),
+      Percent_change  = 100 * mean(U_wide[[pair[2]]] - U_wide[[pair[1]]]) / mean(U_wide[[pair[1]]]),
+      p_value         = test$p.value
+    )
+  })
+
+U_paired %>%
+  kbl(digits = 5, caption = "Unadjusted paired t-tests of relative uncertainty U between formulations. Percent change is relative to the first formulation in each pair.") %>%
+  kable_styling(full_width = FALSE)
+
+cat("Smallest unadjusted paired t-test p-value for U:", round(min(U_paired$p_value), 4), "\n")
+```
+
+### 7.3 Change in between-strain spread when fixing *K* or the initial condition (Section 3.4)
+
+```{r S-change}
+S <- setNames(tableB3$S, tableB3$Formulation)
+
+tibble(
+  Comparison = c(
+    "Fixing K (initial condition free)",
+    "Fixing K (initial condition fixed)",
+    "Fixing the initial condition (K estimated)",
+    "Fixing the initial condition (K fixed)"
+  ),
+  From = c(S[[1]], S[[3]], S[[1]], S[[2]]),
+  To   = c(S[[2]], S[[4]], S[[3]], S[[4]]),
+  Percent_change = 100 * (To / From - 1)
+) %>%
+  kbl(digits = 4, caption = "Relative spread S_k before and after each constraint (paper: +47% and +43% for fixing K).") %>%
+  kable_styling(full_width = FALSE)
+```
+
+### 7.4 Comparison of segmentation approaches (Section 2.2)
+
+Replicate-level M1 parameters are compared between the three HSV-based segmentation variants stored in the CSV (`all`, `NoRemoval` and the final `HSVOnly`, each with the problematic area added back), using a mixed-effects model with segmentation method fixed and strain random.
+
+```{r segmentation}
+seg_methods <- c(
+  "DuckweedArea_all_mm2Prob",
+  "DuckweedArea_NoRemoval_mm2Prob",
+  "DuckweedArea_HSVOnly_mm2Prob"
+)
+
+duckweed_seg <- duckweed_fixed %>%
+  mutate(
+    across(
+      c(DuckweedArea_all_mm2, DuckweedArea_NoRemoval_mm2, DuckweedArea_HSVOnly_mm2),
+      ~ .x + ProblematicArea_mm2,
+      .names = "{.col}Prob"
+    )
+  ) %>%
+  pivot_longer(all_of(seg_methods), names_to = "Method", values_to = "Area_mm2") %>%
+  group_by(DishID, Method, Day) %>%
+  summarise(Area_mm2 = mean(Area_mm2, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    Strain       = str_extract(DishID, "^[^-_]+"),
+    DishID_short = str_extract(DishID, "^[^-]+-[0-9]+")
+  ) %>%
+  filter(!Strain %in% bad_strains, !DishID_short %in% bad_replicates)
+
+seg_params <- fit_M1_table(duckweed_seg, by = c("DishID", "Strain", "Method"))
+
+seg_tests <- map_dfr(
+  c(K_est = "K_est", alpha_est = "alpha_est", k_est = "k_est"),
+  function(par) {
+    mod <- lmer(as.formula(paste(par, "~ Method + (1 | Strain)")), data = seg_params)
+    as.data.frame(emmeans(mod, pairwise ~ Method, adjust = "tukey")$contrasts) %>%
+      mutate(Parameter = par, .before = 1)
+  }
+)
+
+seg_tests %>%
+  kbl(digits = 4, caption = "Tukey-adjusted pairwise comparisons of fitted parameters between segmentation methods.") %>%
+  kable_styling(full_width = FALSE)
+```
+
+The same comparison under the selected formulation (M2, *K* fixed at 962.11 mm²), which is the model used for the strain conclusions. Because *K* is fixed, only *k*, α and *T* can differ between methods. Strain rankings are also compared with the final HSV-only method.
+
+```{r segmentation-M2}
+seg_params_M2 <- duckweed_seg %>%
+  group_by(DishID, Strain, Method) %>%
+  nest() %>%
+  ungroup() %>%
+  mutate(fit = map(data, fit_M2)) %>%
+  filter(!map_lgl(fit, is.null)) %>%
+  mutate(
+    params = map(
+      fit,
+      ~ tidy(.x) %>%
+          select(term, estimate) %>%
+          pivot_wider(names_from = term, values_from = estimate)
+    )
+  ) %>%
+  select(DishID, Strain, Method, params) %>%
+  unnest(params) %>%
+  rename(k_est = k, alpha_est = alpha, T_est = T) %>%
+  filter(
+    alpha_est > 0.1 & alpha_est < 100,
+    T_est > 0 & T_est < 100
+  )
+
+seg_tests_M2 <- map_dfr(
+  c(k_est = "k_est", alpha_est = "alpha_est", T_est = "T_est"),
+  function(par) {
+    mod <- lmer(as.formula(paste(par, "~ Method + (1 | Strain)")), data = seg_params_M2)
+    as.data.frame(emmeans(mod, pairwise ~ Method, adjust = "tukey")$contrasts) %>%
+      mutate(Parameter = par, .before = 1)
+  }
+)
+
+seg_tests_M2 %>%
+  kbl(digits = 4, caption = "Tukey-adjusted pairwise comparisons of M2 parameters between segmentation methods.") %>%
+  kable_styling(full_width = FALSE)
+
+# Strain-mean alpha under each method and Spearman correlation of strain rankings with HSV-only
+seg_strain_alpha <- seg_params_M2 %>%
+  group_by(Method, Strain) %>%
+  summarise(alpha = mean(alpha_est), .groups = "drop") %>%
+  pivot_wider(names_from = Method, values_from = alpha)
+
+hsv_final <- "DuckweedArea_HSVOnly_mm2Prob"
+
+tibble(
+  Method = setdiff(names(seg_strain_alpha)[-1], hsv_final),
+  Spearman_rho_vs_HSVOnly = map_dbl(
+    Method,
+    ~ cor(seg_strain_alpha[[hsv_final]], seg_strain_alpha[[.x]], method = "spearman")
+  )
+) %>%
+  kbl(digits = 3, caption = "Spearman correlation of strain mean alpha (M2) between each alternative segmentation and HSV-only.") %>%
+  kable_styling(full_width = FALSE)
+```
+
+## 8. Sensitivity of the fixed-*K* result to the value of *K*
+
+The paper fixes *K* at the well area (962.11 mm²). This section asks whether the headline result (greater between-strain separation at comparable uncertainty) depends on that exact value. *K* is varied over a grid and M2 is refitted at every value. A grid is used rather than a local slope because the outcomes are non-linear and non-monotone in *K*, and the number of significant pairs is a count. The question is whether the conclusion survives alternative plausible values of *K*, not how steeply a metric changes at one point.
+
+The grid spans 850–1075 mm² in steps of 5 mm² and also includes three anchor values: the well area used in the paper, the largest observed area, and the mean *K* estimated freely by M1. Red lines show the M1 (free *K*) baseline.
+
+```{r sensitivity-K, fig.width=170/25.4, fig.height=120/25.4}
+# M2 with K fixed at K_value
+fit_fixedK <- function(d, K_value) {
+  d <- d %>% arrange(Day)
+  tryCatch(
+    nlsLM(
+      Area_mm2 ~ k + (K_value - k) / (1 + exp(-alpha * (Day - T))),
+      data = d,
+      start = list(k = min(d$Area_mm2, na.rm = TRUE), alpha = 0.5, T = median(d$Day)),
+      control = nls.lm.control(maxiter = 500)
+    ),
+    error = function(e) NULL
+  )
+}
+
+# Refit all retained replicates at one value of K and summarise
+sensitivity_K <- function(K_value) {
+  fits <- duckweed_retained %>%
+    group_by(DishID, Strain) %>%
+    nest() %>%
+    ungroup() %>%
+    mutate(fit = map(data, ~ fit_fixedK(.x, K_value)))
+
+  params <- fits %>%
+    filter(!map_lgl(fit, is.null)) %>%
+    mutate(
+      k_est     = map_dbl(fit, ~ coef(.x)[["k"]]),
+      alpha_est = map_dbl(fit, ~ coef(.x)[["alpha"]]),
+      T_est     = map_dbl(fit, ~ coef(.x)[["T"]]),
+      SSE       = map_dbl(fit, deviance)
+    ) %>%
+    select(DishID, Strain, k_est, alpha_est, T_est, SSE)
+
+  strain <- params %>%
+    group_by(Strain) %>%
+    summarise(
+      k        = mean(k_est),
+      alpha    = mean(alpha_est),
+      T        = mean(T_est),
+      SE_alpha = sd(alpha_est) / sqrt(n()),
+      .groups = "drop"
+    )
+
+  R2 <- duckweed_retained %>%
+    left_join(strain %>% select(Strain, k, alpha, T), by = "Strain") %>%
+    mutate(pred = boltzmann(Day, k, K_value, alpha, T)) %>%
+    r2_by_strain()
+
+  tibble(
+    K                 = K_value,
+    S_k               = sd(strain$alpha) / mean(strain$alpha),
+    U_bar             = mean(strain$SE_alpha / strain$alpha),
+    Significant_pairs = sum(as.data.frame(pairs(emmeans(lm(alpha_est ~ Strain, data = params), ~ Strain)))$p.value < 0.05),
+    Mean_R2           = mean(R2$total_R2),
+    Total_SSE         = sum(params$SSE),
+    Failed_fits       = nrow(fits) - nrow(params),
+    strain_alpha      = list(strain %>% select(Strain, alpha))
+  )
+}
+
+# Grid of K values plus anchors
+K_anchors <- c(
+  "Mean M1 estimate"  = mean(M1_params$K_est, na.rm = TRUE),
+  "Largest observed"  = max(duckweed_retained$Area_mm2, na.rm = TRUE),
+  "Well area (paper)" = K_fixed
+)
+K_grid <- sort(unique(c(seq(850, 1075, by = 5), unname(K_anchors))))
+
+sens <- map_dfr(K_grid, sensitivity_K)
+
+# Agreement of the strain ranking with the paper's M2 ranking (K = well area)
+ref_alpha <- sens$strain_alpha[[which(sens$K == K_fixed)]]
+sens <- sens %>%
+  mutate(
+    Spearman_vs_paper = map_dbl(
+      strain_alpha,
+      ~ cor(.x$alpha[match(ref_alpha$Strain, .x$Strain)], ref_alpha$alpha, method = "spearman")
+    ),
+    Top_two = map_chr(strain_alpha, ~ paste(.x$Strain[order(-.x$alpha)][1:2], collapse = ", "))
+  )
+
+# Check: the refit at K = well area reproduces M2
+cat("Largest difference from the M2 strain means at K = well area:",
+    format(max(abs(ref_alpha$alpha - M2_strain$alpha[match(ref_alpha$Strain, M2_strain$Strain)])), digits = 3), "\n")
+
+sens %>%
+  select(-strain_alpha) %>%
+  kbl(digits = 4, caption = "M2 refitted over a grid of fixed K values (mm\u00b2).") %>%
+  kable_styling(full_width = FALSE)
+
+# Baseline: M1 (K estimated)
+baseline <- tibble(
+  Metric = c("S_k", "U_bar", "Significant_pairs", "Mean_R2"),
+  Value  = c(
+    tableB3$S[1],
+    tableB3$U_bar[1],
+    sum(as.data.frame(pairs(emmeans(lm_alpha_free, ~ Strain)))$p.value < 0.05),
+    R2_summary$Mean_R2[1]
+  )
+)
+
+metric_labels <- c(
+  S_k               = "Relative spread (S_k)",
+  U_bar             = "Mean relative uncertainty",
+  Significant_pairs = "Significant pairs (of 66)",
+  Spearman_vs_paper = "Spearman rho vs paper ranking",
+  Mean_R2           = "Mean strain R-squared",
+  Total_SSE         = "Total residual SS"
+)
+
+sens_long <- sens %>%
+  select(K, all_of(names(metric_labels))) %>%
+  pivot_longer(-K, names_to = "Metric", values_to = "Value") %>%
+  mutate(Metric = factor(Metric, levels = names(metric_labels), labels = metric_labels))
+
+baseline <- baseline %>%
+  mutate(Metric = factor(Metric, levels = names(metric_labels), labels = metric_labels))
+
+anchors_df <- tibble(Anchor = names(K_anchors), K = unname(K_anchors))
+
+ggplot(sens_long, aes(K, Value)) +
+  geom_vline(data = anchors_df, aes(xintercept = K, linetype = Anchor), colour = "grey50") +
+  geom_hline(data = baseline, aes(yintercept = Value), colour = "firebrick", linewidth = 0.4) +
+  geom_line() +
+  geom_point(size = 1) +
+  facet_wrap(~ Metric, scales = "free_y", ncol = 2) +
+  labs(x = expression(paste("Fixed carrying capacity ", italic(K), " (", mm^2, ")")), y = NULL, linetype = NULL) +
+  theme_bw(base_size = 9) +
+  theme(legend.position = "bottom")
+
+ggsave(
+  filename = "Sensitivity_FixedK.pdf",
+  width = 170,
+  height = 120,
+  units = "mm",
+  device = cairo_pdf
+)
+
+metric_labels <- c(
+  S_k = "Relative spread (S_k)",
+  Significant_pairs = "Significant pairs (of 66)"
+)
+
+sens_long <- sens %>%
+  select(K, S_k, Significant_pairs) %>%
+  pivot_longer(
+    cols = -K,
+    names_to = "Metric",
+    values_to = "Value"
+  ) %>%
+  mutate(
+    Metric = factor(
+      Metric,
+      levels = names(metric_labels),
+      labels = unname(metric_labels)
+    )
+  )
+
+# Plot 1: all metrics against K, with a dashed line at the well area (K = 962.11)
+metric_labels <- c(
+  S_k               = "Relative spread (S_k)",
+  U_bar             = "Mean relative uncertainty",
+  Significant_pairs = "Significant pairs (of 66)",
+  Spearman_vs_paper = "Spearman rho vs paper ranking",
+  Mean_R2           = "Mean strain R-squared",
+  Total_SSE         = "Total residual SS"
+)
+
+sens_long <- sens %>%
+  select(K, all_of(names(metric_labels))) %>%
+  pivot_longer(-K, names_to = "Metric", values_to = "Value") %>%
+  mutate(Metric = factor(Metric, levels = names(metric_labels), labels = metric_labels))
+
+ggplot(sens_long, aes(K, Value)) +
+  geom_vline(xintercept = K_fixed, linetype = "dashed", colour = "grey50") +
+  geom_line() +
+  geom_point(size = 1) +
+  facet_wrap(~ Metric, scales = "free_y", ncol = 2) +
+  labs(x = expression(paste("Fixed carrying capacity ", italic(K), " (", mm^2, ")")), y = NULL) +
+  theme_bw(base_size = 9)
+
+h   <- 0.01
+S_0 <- sens$S_k[sens$K == K_fixed]
+elasticity <- (sensitivity_K(K_fixed*(1+h))$S_k - sensitivity_K(K_fixed*(1-h))$S_k) / S_0 / (2*h)
+max_change_5pct <- sens %>% filter(K >= 0.95*K_fixed, K <= 1.05*K_fixed) %>%
+  summarise(max(abs(S_k / S_0 - 1))) %>% pull()
+
+ggsave(
+  filename = "Sensitivity_FixedKTables.pdf",
+  width = 170,
+  height = 120,
+  units = "mm",
+  device = cairo_pdf
+)
+
+```
+
+```{r}
+# Plot 2: relative spread against K
+ggplot(sens, aes(x = K, y = S_k)) +
+  geom_vline(xintercept = K_fixed, linetype = "dashed", colour = "grey50") +
+  geom_line() +
+  geom_point(size = 1.5) +
+  labs(
+    x = expression(paste(
+      "Fixed carrying capacity ",
+      italic(K), " (", mm^2, ")"
+    )),
+    y = expression(S[k])
+  ) +
+  theme_bw(base_size = 10)
+
+ggsave(
+  filename = "Sensitivity_FixedK.pdf",
+  width = 100,
+  height = 80,
+  units = "mm",
+  device = cairo_pdf
+)
+```
+
+```{r rmse-aic, fig.width=9, fig.height=4}
+# ============================================================
+# RMSE scaled by each fit's own carrying capacity (%) and AIC of every replicate fit, under M1-M4
+# Needs: duckweed_retained, fit_M1(), fit_M2(), boltzmann_A0(), K_fixed
+# ============================================================
+
+threshold <- 5           # scaled RMSE threshold used in the summary tables (%)
+
+model_labels <- c(
+  M1 = "M1: Estimated K, Estimated IC",
+  M2 = "M2: Fixed K, Estimated IC",
+  M3 = "M3: Estimated K, Fixed IC",
+  M4 = "M4: Fixed K, Fixed IC"
+)
+
+# Refit one replicate under all four formulations and KEEP the nls objects
+# (same data, start values, bounds and settings as fit_M1(), fit_M2(), fit_M3(), fit_M4())
+fit_all_models <- function(d) {
+  d  <- d %>% arrange(Day)
+  A0 <- d$Area_mm2[1]                       # observed day-0 area (fixed in M3 and M4)
+
+  list(
+    M1 = fit_M1(d),
+    M2 = fit_M2(d),
+    M3 = tryCatch(
+      nlsLM(
+        Area_mm2 ~ boltzmann_A0(Day, A0, K, alpha, T),
+        data = d,
+        start = list(K = max(d$Area_mm2), alpha = 0.5, T = median(d$Day)),
+        lower = c(100, 0.01, 1), upper = c(2000, 5, 40),
+        control = nls.lm.control(maxiter = 500)
+      ),
+      error = function(e) NULL
+    ),
+    M4 = tryCatch(
+      nlsLM(
+        Area_mm2 ~ boltzmann_A0(Day, A0, K_fixed, alpha, T),
+        data = d,
+        start = list(alpha = 0.5, T = median(d$Day)),
+        lower = c(0.01, 1), upper = c(5, 40),
+        control = nls.lm.control(maxiter = 500)
+      ),
+      error = function(e) NULL
+    )
+  )
+}
+
+# RMSE (sqrt of the mean squared residual, as in Fig. 3), RMSE scaled by the carrying capacity of
+# that fit (%), AIC and AICc of one fit. The carrying capacity K is the replicate's own estimate
+# for M1 and M3 and the fixed value (962.11 mm^2) for M2 and M4.
+fit_stats <- function(fit) {
+  if (is.null(fit)) {
+    return(tibble(n = NA, n_par = NA, K = NA_real_, RMSE = NA_real_, RMSE_pct = NA_real_, AIC = NA_real_, AICc = NA_real_))
+  }
+  n     <- length(residuals(fit))
+  n_par <- attr(logLik(fit), "df")          # estimated parameters + the residual variance
+  K_fit <- if ("K" %in% names(coef(fit))) unname(coef(fit)[["K"]]) else K_fixed
+  rmse  <- sqrt(mean(residuals(fit)^2))
+  tibble(
+    n        = n,
+    n_par    = n_par,
+    K        = K_fit,                       # mm^2
+    RMSE     = rmse,                        # mm^2
+    RMSE_pct = 100 * rmse / K_fit,          # % of this fit's carrying capacity
+    AIC      = AIC(fit),
+    AICc     = AIC(fit) + 2 * n_par * (n_par + 1) / (n - n_par - 1)   # small-sample correction (n = 13 per replicate)
+  )
+}
+
+# One row per replicate (dish) per model
+fit_metrics <- duckweed_retained %>%
+  group_by(DishID, Strain) %>%
+  nest() %>%
+  ungroup() %>%
+  mutate(fits = map(data, fit_all_models)) %>%
+  mutate(stats = map(fits, ~ imap_dfr(.x, ~ fit_stats(.x) %>% mutate(Model = .y)))) %>%
+  select(DishID, Strain, stats) %>%
+  unnest(stats) %>%
+  mutate(Model = factor(Model, levels = names(model_labels), labels = unname(model_labels)))
+
+stopifnot(!anyNA(fit_metrics$RMSE))         # every replicate fitted under every model
+
+# Summary over all replicates for each model, including how many fall below the threshold
+fit_metrics %>%
+  group_by(Model) %>%
+  summarise(
+    Replicates      = n(),
+    Below_threshold = sum(RMSE_pct < threshold),
+    Percent_below   = 100 * mean(RMSE_pct < threshold),
+    across(c(RMSE_pct, AIC), list(mean = mean, sd = sd, median = median, min = min, max = max), .names = "{.col}_{.fn}"),
+    .groups = "drop"
+  ) %>%
+  kbl(
+    digits = 2,
+    caption = paste0("RMSE scaled by the carrying capacity of each fit (% of K) and AIC of the replicate fits ",
+                     "under each formulation. K is the replicate's estimated value for M1 and M3 and 962.11 mm\u00b2 ",
+                     "for M2 and M4. Below_threshold counts replicates with scaled RMSE below ", threshold, "%.")
+  ) %>%
+  kable_styling(full_width = FALSE)
+
+# Replicates at or above the threshold, if any
+fit_metrics %>%
+  filter(RMSE_pct >= threshold) %>%
+  select(Model, DishID, K, RMSE, RMSE_pct) %>%
+  arrange(Model, desc(RMSE_pct)) %>%
+  kbl(digits = 2, caption = paste0("Replicate fits with scaled RMSE of ", threshold, "% or more.")) %>%
+  kable_styling(full_width = FALSE)
+
+# ------------------------------------------------------------
+# Distribution of the replicate-level values, by model (violin + box plot)
+# ------------------------------------------------------------
+model_cols <- c("#0072B2", "#D55E00", "#009E73", "#CC79A7")
+names(model_cols) <- unname(model_labels)
+
+dist_plot <- function(metric, ylab) {
+  ggplot(fit_metrics, aes(x = Model, y = .data[[metric]], fill = Model)) +
+    geom_violin(alpha = 0.25, colour = NA, scale = "width") +
+    geom_boxplot(width = 0.2, outlier.shape = NA, fill = "white") +
+    geom_point(position = position_jitter(width = 0.08, height = 0, seed = 1), size = 1, alpha = 0.6) +
+    scale_fill_manual(values = model_cols) +
+    scale_x_discrete(labels = names(model_labels)) +
+    labs(x = NULL, y = ylab) +
+    theme_bw(base_size = 11) +
+    theme(legend.position = "none")
+}
+
+fig_dist <- dist_plot("RMSE_pct", expression(NRMSE[K]~" (%)")) + dist_plot("AIC", "AIC")
+fig_dist
+
+ggsave(
+  filename = "RMSE_AIC_Distributions.pdf",
+  plot     = fig_dist,
+  device   = cairo_pdf,
+  width    = 170,
+  height   = 90,
+  units    = "mm"
+)
+```
+
+## 9. Results in the paper that are not produced here
+
+| Result | Reason |
+|---|---|
+| Figures 1, 2a and 2b; Table 2 (HSV thresholds); ROC AUC, the chosen V cut-off and its 91% / 97% accuracy; the 7.5% non-growing share in the overlap region; the 20 ruler measurements; well-boundary detection and the < 0.5% well-size difference | Produced by the MATLAB image-processing workflow from the raw images and manually sampled pixels. None of these inputs are in the CSV. |
+| Tables 3 and 4 and the model equations | Definitions and notation; no calculation. |
+| "Visual inspection of the residuals revealed no apparent systematic patterns" (Fig. 3 caption) | A visual judgement, not a computed result. |
