@@ -8,6 +8,7 @@ This repository holds:
   - DuckweedImageProcessing.m
   - Duckweed_ImageProcessing_Bounds.m
 - R code to perform the analysis and generate the figures in the manuscript.
+
 | Item | Where |
 |---|---|
 | Table 1 (two-point RGR rankings) | Section 4 |
