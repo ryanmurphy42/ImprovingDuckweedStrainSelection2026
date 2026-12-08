@@ -5,8 +5,8 @@ Preprint: To be uploaded.
 This repository holds:
 - Experimental images collected during the experiment. 14 strains each with 6 replicate wells measured on Days 0, 2, 4, 7, 9, 11, 14, 16, 18, 21, 23, 25, 28.
 - MATLAB to perform the analysis and generate the figures in the manuscript, specifically Figures 1, 2a and 2b and the image-processing values.
-  - DuckweedImageProcessing.m
-  - Duckweed_ImageProcessing_Bounds.m
+  - DuckweedImageProcessing.m - To perform image processing.
+  - Duckweed_ImageProcessing_Bounds.m - To identify regions of nongrowing vs growing duckweed.
 - R code to perform the analysis and generate the figures in the manuscript.
 
 | Item | Location in manuscript |
