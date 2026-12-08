@@ -1,6 +1,6 @@
 # Brinkworth et al. (2026)  Improving duckweed strain selection through image-based phenotyping and constrained nonlinear growth modelling
 
-Preprint: To be uploaded
+Preprint: To be uploaded.
 
 This repository holds:
 - Experimental images collected during the experiment. 14 strains each with 6 replicate wells measured on Days 0, 2, 4, 7, 9, 11, 14, 16, 18, 21, 23, 25, 28.
